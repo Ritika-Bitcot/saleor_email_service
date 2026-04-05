@@ -18,131 +18,162 @@ logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Saleor Webhook Handler", version="1.0.0")
 
-# Saleor webhook secret (you should set this in your environment variables)
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "your-webhook-secret-key")
 
+
 def verify_webhook_signature(payload: bytes, signature: str) -> bool:
-    """
-    Verify the webhook signature from Saleor
-    """
     if not signature:
         return False
-    
-    # Remove the 'sha256=' prefix if present
     if signature.startswith('sha256='):
         signature = signature[7:]
-    
-    # Calculate expected signature
     expected_signature = hmac.new(
         WEBHOOK_SECRET.encode('utf-8'),
         payload,
         hashlib.sha256
     ).hexdigest()
-    
-    # Use hmac.compare_digest for secure comparison
     return hmac.compare_digest(signature, expected_signature)
+
+
+def extract_order_data(payload: Any) -> Dict[str, Any]:
+    """
+    Normalize Saleor webhook payload to a flat order dict.
+
+    Saleor can send the payload in three formats:
+      - List (legacy):        [{...order fields...}]
+      - Subscription format:  {"order": {...}}
+      - Direct dict:          {...order fields...}
+    """
+    if isinstance(payload, list):
+        return payload[0] if payload else {}
+    if isinstance(payload, dict):
+        return payload.get('order', payload)
+    return {}
+
+
+def get_customer_email(order_data: Dict[str, Any]) -> str:
+    """Return customer email handling both camelCase and snake_case field names."""
+    return order_data.get('userEmail') or order_data.get('user_email', '')
+
 
 @app.post("/saleor-webhook/")
 async def handle_saleor_webhook(request: Request):
-    """
-    Handle incoming webhook events from Saleor
-    """
     try:
-        # Get the signature from headers
-        signature = request.headers.get("X-Saleor-Signature")
-        
-        # Get the raw body
         body = await request.body()
-        
-        # Verify webhook signature (temporarily disabled for testing)
+
+        # Verify webhook signature (disabled for local testing)
+        # signature = request.headers.get("X-Saleor-Signature")
         # if not verify_webhook_signature(body, signature):
-        #     logger.warning("Invalid webhook signature")
         #     raise HTTPException(status_code=401, detail="Invalid signature")
-        
-        # Parse the webhook payload
+
         payload = json.loads(body.decode('utf-8'))
-        
-        # Log the webhook event
-        logger.info(f"Received webhook event: {payload.get('type', 'unknown')}")
-        
-        # Handle ORDER_CREATED event
-        event_type = payload.get('type')
-        
-        if event_type == 'ORDER_CREATED':
-            await handle_order_created(payload)
+
+        # Event type comes from the Saleor-Event header
+        event_type = request.headers.get("Saleor-Event", "").lower()
+        logger.info(f"Received webhook event: {event_type}")
+
+        # Extract order data from whatever format Saleor sent
+        order_data = extract_order_data(payload)
+        logger.info(f"Order data: {order_data}")
+
+        handlers = {
+            'order_created':   handle_order_created,
+            'order_confirmed': handle_order_confirmed,
+            'order_cancelled': handle_order_cancelled,
+            'order_fulfilled': handle_order_fulfilled,
+            'order_updated':   handle_order_updated,
+        }
+
+        handler = handlers.get(event_type)
+        if handler:
+            await handler(order_data)
         else:
             logger.info(f"Unhandled event type: {event_type}")
             return JSONResponse(content={"status": "ignored", "message": f"Event type {event_type} is not handled"})
-        
+
         return JSONResponse(content={"status": "success", "message": "Webhook received"})
-        
+
     except json.JSONDecodeError:
         logger.error("Invalid JSON in webhook payload")
         raise HTTPException(status_code=400, detail="Invalid JSON")
     except Exception as e:
-        logger.error(f"Error processing webhook: {str(e)}")
+        logger.error(f"Error processing webhook: {str(e)}", exc_info=True)
         raise HTTPException(status_code=500, detail="Internal server error")
 
-async def handle_order_created(payload: Dict[str, Any]):
-    """
-    Handle ORDER_CREATED event
-    """
-    try:
-        order_data = payload.get('payload', {})
-        order_id = order_data.get('id')
-        customer_email = order_data.get('userEmail')
-        total_amount = order_data.get('total', {}).get('gross', {}).get('amount')
-        currency = order_data.get('total', {}).get('gross', {}).get('currency')
-        
-        logger.info(f"Order created - ID: {order_id}, Email: {customer_email}, Amount: {total_amount} {currency}")
-        
-        # Send email to customer with complete order data
-        await send_order_confirmation_email(order_data)
-        
-    except Exception as e:
-        logger.error(f"Error handling order created event: {str(e)}")
 
-async def send_order_confirmation_email(order_data: Dict[str, Any]):
-    """
-    Send order confirmation email to customer using the email service
-    """
+async def handle_order_created(order_data: Dict[str, Any]):
     try:
-        customer_email = order_data.get('userEmail')
-        
-        if not customer_email:
-            logger.warning("No customer email found in order data")
-            return False
-        
-        # Send email using the email service
-        success = await email_service.send_order_confirmation_email(
+        customer_email = get_customer_email(order_data)
+        logger.info(f"Order created - ID: {order_data.get('id')}, Email: {customer_email}")
+        await email_service.send_order_confirmation_email(
             customer_email=customer_email,
             order_data=order_data
         )
-        
-        if success:
-            logger.info(f"Order confirmation email sent successfully to {customer_email}")
-        else:
-            logger.error(f"Failed to send order confirmation email to {customer_email}")
-        
-        return success
-        
+        await email_service.send_admin_notification_email(order_data=order_data, event="ORDER_CREATED")
     except Exception as e:
-        logger.error(f"Error sending email: {str(e)}")
-        return False
+        logger.error(f"Error handling order_created: {str(e)}", exc_info=True)
+
+
+async def handle_order_confirmed(order_data: Dict[str, Any]):
+    try:
+        logger.info(f"Order confirmed - ID: {order_data.get('id')}")
+        await email_service.send_order_status_email(
+            order_data=order_data,
+            subject_prefix="Order Confirmed",
+            status_message="Your order has been confirmed and is being processed."
+        )
+        await email_service.send_admin_notification_email(order_data=order_data, event="ORDER_CONFIRMED")
+    except Exception as e:
+        logger.error(f"Error handling order_confirmed: {str(e)}", exc_info=True)
+
+
+async def handle_order_cancelled(order_data: Dict[str, Any]):
+    try:
+        logger.info(f"Order cancelled - ID: {order_data.get('id')}")
+        await email_service.send_order_status_email(
+            order_data=order_data,
+            subject_prefix="Order Cancelled",
+            status_message="Your order has been cancelled. If you have questions, please contact support."
+        )
+        await email_service.send_admin_notification_email(order_data=order_data, event="ORDER_CANCELLED")
+    except Exception as e:
+        logger.error(f"Error handling order_cancelled: {str(e)}", exc_info=True)
+
+
+async def handle_order_fulfilled(order_data: Dict[str, Any]):
+    try:
+        logger.info(f"Order fulfilled - ID: {order_data.get('id')}")
+        await email_service.send_order_status_email(
+            order_data=order_data,
+            subject_prefix="Order Shipped",
+            status_message="Great news! Your order has been fulfilled and is on its way."
+        )
+        await email_service.send_admin_notification_email(order_data=order_data, event="ORDER_FULFILLED")
+    except Exception as e:
+        logger.error(f"Error handling order_fulfilled: {str(e)}", exc_info=True)
+
+
+async def handle_order_updated(order_data: Dict[str, Any]):
+    try:
+        logger.info(f"Order updated - ID: {order_data.get('id')}, Status: {order_data.get('status')}")
+        await email_service.send_order_status_email(
+            order_data=order_data,
+            subject_prefix="Order Updated",
+            status_message="Your order has been updated. See the latest details below."
+        )
+        await email_service.send_admin_notification_email(order_data=order_data, event="ORDER_UPDATED")
+    except Exception as e:
+        logger.error(f"Error handling order_updated: {str(e)}", exc_info=True)
+
 
 @app.get("/")
 async def root():
-    """
-    Health check endpoint
-    """
     return {"message": "Saleor Webhook Handler is running"}
+
 
 @app.get("/health")
 async def health_check():
-    """
-    Health check endpoint
-    """
     return {"status": "healthy"}
+
 
 if __name__ == "__main__":
     import uvicorn

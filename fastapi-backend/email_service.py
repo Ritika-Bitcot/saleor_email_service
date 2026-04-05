@@ -27,7 +27,8 @@ class EmailService:
         try:
             # Create message
             message = MIMEMultipart("alternative")
-            message["Subject"] = f"Order Confirmation - Order #{order_data.get('id', 'N/A')}"
+            order_number = order_data.get('number') or order_data.get('id', 'N/A')
+            message["Subject"] = f"Order Confirmation - Order #{order_number}"
             message["From"] = self.from_email
             message["To"] = customer_email
             
@@ -65,8 +66,8 @@ class EmailService:
                         <h3>Items Ordered</h3>
                         {% for line in lines %}
                         <div class="product-item">
-                            <p><strong>{{ line.product_name }}</strong></p>
-                            <p>Quantity: {{ line.quantity }} | Price: {{ line.unit_price.gross.amount }} {{ line.unit_price.gross.currency }}</p>
+                            <p><strong>{{ line.productName }}</strong></p>
+                            <p>Quantity: {{ line.quantity }} | Price: {{ line.unitPrice.gross.amount }} {{ line.unitPrice.gross.currency }}</p>
                         </div>
                         {% endfor %}
                         
@@ -98,15 +99,16 @@ class EmailService:
             # Render template with order data
             template = Template(html_template)
             
-            # Prepare template data with fallbacks for missing fields
+            # Saleor may send camelCase (subscription) or snake_case (legacy) field names
+            shipping_addr = order_data.get('shippingAddress') or order_data.get('shipping_address', {})
             template_data = {
                 'order_id': order_data.get('id', 'N/A'),
                 'created': order_data.get('created', 'N/A'),
-                'customer_name': f"{order_data.get('shippingAddress', {}).get('firstName', '')} {order_data.get('shippingAddress', {}).get('lastName', '')}".strip() or 'N/A',
-                'customer_email': order_data.get('userEmail', 'N/A'),
+                'customer_name': f"{shipping_addr.get('firstName', shipping_addr.get('first_name', ''))} {shipping_addr.get('lastName', shipping_addr.get('last_name', ''))}".strip() or 'N/A',
+                'customer_email': order_data.get('userEmail') or order_data.get('user_email', 'N/A'),
                 'lines': order_data.get('lines', []),
                 'total': order_data.get('total', {}),
-                'shipping_address': order_data.get('shippingAddress', {})
+                'shipping_address': shipping_addr,
             }
             
             html_content = template.render(**template_data)
@@ -124,6 +126,94 @@ class EmailService:
             logger.error(f"Error sending order confirmation email: {str(e)}")
             return False
     
+    async def send_order_status_email(self, order_data: dict, subject_prefix: str, status_message: str) -> bool:
+        """
+        Send a simple order status update email to the customer
+        """
+        try:
+            customer_email = order_data.get('userEmail') or order_data.get('user_email')
+            if not customer_email:
+                logger.warning("No customer email found, skipping status email")
+                return False
+
+            order_number = order_data.get('number', order_data.get('id', 'N/A'))
+            message = MIMEMultipart("alternative")
+            message["Subject"] = f"{subject_prefix} - Order #{order_number}"
+            message["From"] = self.from_email
+            message["To"] = customer_email
+
+            html = f"""
+            <!DOCTYPE html>
+            <html>
+            <body style="font-family: Arial, sans-serif; color: #333;">
+                <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+                    <h2>{subject_prefix}</h2>
+                    <p>{status_message}</p>
+                    <p><strong>Order Number:</strong> #{order_number}</p>
+                    <p><strong>Status:</strong> {order_data.get('status', 'N/A')}</p>
+                    <hr>
+                    <p style="color: #666; font-size: 12px;">This is an automated message. Please do not reply.</p>
+                </div>
+            </body>
+            </html>
+            """
+
+            message.attach(MIMEText(html, "html"))
+            await self._send_email(message)
+            logger.info(f"Status email ({subject_prefix}) sent to {customer_email}")
+            return True
+
+        except Exception as e:
+            logger.error(f"Error sending order status email: {str(e)}")
+            return False
+
+    async def send_admin_notification_email(self, order_data: dict, event: str = "ORDER_CREATED") -> bool:
+        """
+        Send new order notification email to admin
+        """
+        try:
+            admin_email = os.getenv("ADMIN_EMAIL")
+            if not admin_email:
+                logger.warning("ADMIN_EMAIL not configured, skipping admin notification")
+                return False
+
+            order_id = order_data.get('id', 'N/A')
+            order_number = order_data.get('number', 'N/A')
+            customer_email = order_data.get('userEmail') or order_data.get('user_email', 'N/A')
+            total = order_data.get('total', {}).get('gross', {})
+            total_amount = total.get('amount', 'N/A')
+            currency = total.get('currency', '')
+
+            message = MIMEMultipart("alternative")
+            message["Subject"] = f"[{event}] Order #{order_number}"
+            message["From"] = self.from_email
+            message["To"] = admin_email
+
+            html = f"""
+            <!DOCTYPE html>
+            <html>
+            <body style="font-family: Arial, sans-serif; color: #333;">
+                <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
+                    <h2>New Order Received</h2>
+                    <p><strong>Order ID:</strong> {order_id}</p>
+                    <p><strong>Order Number:</strong> {order_number}</p>
+                    <p><strong>Customer Email:</strong> {customer_email}</p>
+                    <p><strong>Total:</strong> {total_amount} {currency}</p>
+                    <p><strong>Status:</strong> {order_data.get('status', 'N/A')}</p>
+                </div>
+            </body>
+            </html>
+            """
+
+            message.attach(MIMEText(html, "html"))
+            await self._send_email(message)
+            logger.info(f"Admin notification email sent to {admin_email}")
+            return True
+
+        except Exception as e:
+            logger.error(f"Error sending admin notification email: {str(e)}")
+            return False
+
     async def _send_email(self, message: MIMEMultipart):
         """
         Send email using SMTP

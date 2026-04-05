@@ -58,6 +58,8 @@ services:
     restart: unless-stopped
     networks:
       - saleor-backend-tier
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     env_file:
       - common.env
       - backend.env
